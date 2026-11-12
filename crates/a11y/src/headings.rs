@@ -7,7 +7,7 @@ use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString};
 use pdfcraft_fonts::pdf::Metrics;
 use pdfcraft_model::Page;
 
-use crate::alt::{page_content, standard, tree_root};
+use crate::alt::{standard, tree_root};
 
 const MAX_HEADINGS: usize = 10_000;
 const MAX_VISITS: usize = 1_000_000;
@@ -162,20 +162,29 @@ impl Walker<'_> {
 
     fn texts_of(&mut self, page: usize) -> &HashMap<i64, String> {
         let (doc, pages) = (self.doc, self.pages);
-        self.texts.entry(page).or_insert_with(|| pages.get(page).map(|p| mcid_texts(doc, &p.dict)).unwrap_or_default())
+        self.texts.entry(page).or_insert_with(|| {
+            pages
+                .get(page)
+                .map(|p| marked_texts(doc, &p.dict, TextBounds { per_mark: MAX_TITLE * 4, strict: false }).unwrap_or_default())
+                .unwrap_or_default()
+        })
     }
 }
 
 struct MarkedContent {
     mcid: Option<i64>,
-    replacement: Option<String>,
+    artifact: bool,
+    replacement: Option<std::sync::Arc<str>>,
     emitted: bool,
 }
 
-fn replacement_text(doc: &Document, value: &Object) -> Option<String> {
+fn replacement_text(doc: &Document, value: &Object, bounds: TextBounds, decoded: &mut usize) -> Result<Option<std::sync::Arc<str>>, String> {
     let indirect = value.as_ref().map(|r| doc.get(r));
-    let string = indirect.as_deref().unwrap_or(value).as_string()?;
-    let mut prefix = string.bytes.get(..string.bytes.len().min(MAX_TITLE * 16 + 4))?;
+    let Some(string) = indirect.as_deref().unwrap_or(value).as_string() else { return Ok(None) };
+    if bounds.strict && string.bytes.len() > bounds.per_mark / 4 {
+        return Err("ActualText exceeds the text decoding limit".into());
+    }
+    let mut prefix = &string.bytes[..string.bytes.len().min(bounds.per_mark.saturating_mul(4).saturating_add(4))];
     if prefix.len() < string.bytes.len()
         && !string.bytes.starts_with(&[0xFE, 0xFF])
         && !string.bytes.starts_with(&[0xEF, 0xBB, 0xBF])
@@ -183,13 +192,18 @@ fn replacement_text(doc: &Document, value: &Object) -> Option<String> {
         && error.error_len().is_none()
     {
         // A split UTF-8 character must not switch the prefix to PDFDocEncoding.
-        prefix = prefix.get(..error.valid_up_to())?;
+        prefix = &prefix[..error.valid_up_to()];
     }
-    Some(PdfString::literal(prefix).to_text().chars().take(MAX_TITLE * 4).collect())
+    let allowance = prefix.len().saturating_mul(4);
+    if allowance > (64usize << 20).saturating_sub(*decoded) {
+        return Err("replacement decoding exceeds 64 MiB".into());
+    }
+    *decoded += allowance;
+    Ok(Some(PdfString::literal(prefix).to_text().chars().take(bounds.per_mark).collect::<String>().into()))
 }
 
 /// The text each marked-content id shows on a page (text drawn directly in the page content).
-fn mcid_texts(doc: &Document, page: &Dict) -> HashMap<i64, String> {
+pub(crate) fn marked_texts(doc: &Document, page: &Dict, bounds: TextBounds) -> Result<HashMap<i64, String>, String> {
     let resources = page.get(b"Resources");
     let indirect_resources = resources.and_then(Object::as_ref).map(|r| doc.get(r));
     let res = indirect_resources.as_deref().or(resources).and_then(Object::as_dict);
@@ -203,9 +217,22 @@ fn mcid_texts(doc: &Document, page: &Dict) -> HashMap<i64, String> {
     let mut font: Option<Vec<u8>> = None;
     let mut stack: Vec<MarkedContent> = Vec::new();
     let mut out: HashMap<i64, String> = HashMap::new();
-    for op in pdfcraft_content::parse(&page_content(doc, page)).ops {
+    let parsed = pdfcraft_content::parse(&bounded_content(doc, page)?);
+    if parsed.ops.len() > 100_000 {
+        return Err("marked content exceeds 100000 operations".into());
+    }
+    let mut retained = 0;
+    let mut replacements: HashMap<Vec<u8>, Option<std::sync::Arc<str>>> = HashMap::new();
+    let mut decoded_replacements = 0;
+    for op in parsed.ops {
+        if stack.len() >= if bounds.strict { MAX_DEPTH } else { 1024 } {
+            return Err("marked content exceeds 256 levels".into());
+        }
+        if out.len() >= 100_000 {
+            return Err("marked content exceeds 100000 identifiers".into());
+        }
         match op.op.as_slice() {
-            b"BMC" => stack.push(MarkedContent { mcid: None, replacement: None, emitted: false }),
+            b"BMC" => stack.push(MarkedContent { mcid: None, artifact: op.name(0) == Some(b"Artifact"), replacement: None, emitted: false }),
             b"BDC" => {
                 let property = match op.operands.get(1) {
                     Some(Object::Name(n)) => props.and_then(|p| p.get(n)),
@@ -217,9 +244,24 @@ fn mcid_texts(doc: &Document, page: &Dict) -> HashMap<i64, String> {
                 let replacement = if stack.iter().any(|m| m.replacement.is_some()) {
                     None
                 } else {
-                    dict.and_then(|d| d.get(b"ActualText")).and_then(|v| replacement_text(doc, v))
+                    match op.operands.get(1) {
+                        Some(Object::Name(name)) => {
+                            if !replacements.contains_key(name) {
+                                let text = match dict.and_then(|d| d.get(b"ActualText")) {
+                                    Some(v) => replacement_text(doc, v, bounds, &mut decoded_replacements)?,
+                                    None => None,
+                                };
+                                replacements.insert(name.clone(), text);
+                            }
+                            replacements.get(name).cloned().flatten()
+                        }
+                        _ => match dict.and_then(|d| d.get(b"ActualText")) {
+                            Some(v) => replacement_text(doc, v, bounds, &mut decoded_replacements)?,
+                            None => None,
+                        },
+                    }
                 };
-                stack.push(MarkedContent { mcid, replacement, emitted: false });
+                stack.push(MarkedContent { mcid, artifact: op.name(0) == Some(b"Artifact"), replacement, emitted: false });
             }
             b"EMC" => {
                 stack.pop();
@@ -228,12 +270,16 @@ fn mcid_texts(doc: &Document, page: &Dict) -> HashMap<i64, String> {
                 font = op.name(0).map(<[u8]>::to_vec);
                 if let Some(name) = op.name(0)
                     && !metrics.contains_key(name)
-                    && let Some(f) = fonts.and_then(|f| f.get(name)).map(|f| doc.resolve(f)).and_then(|f| f.as_dict().cloned())
+                    && let Some(value) = fonts.and_then(|f| f.get(name)).map(|f| doc.resolve(f))
+                    && let Some(f) = value.as_dict()
                 {
-                    metrics.insert(name.to_vec(), Metrics::from_dict(doc, &f));
+                    metrics.insert(name.to_vec(), Metrics::from_dict(doc, f));
                 }
             }
             _ => {}
+        }
+        if bounds.strict && stack.iter().any(|m| m.artifact) {
+            continue;
         }
         let id = stack.iter().rev().find_map(|m| m.mcid);
         if let Some(span) = stack.iter_mut().find(|m| m.replacement.is_some()) {
@@ -243,41 +289,107 @@ fn mcid_texts(doc: &Document, page: &Dict) -> HashMap<i64, String> {
                 if let Some(id) = id {
                     let text = out.entry(id).or_default();
                     for c in span.replacement.iter().flat_map(|s| s.chars()) {
-                        if text.len().saturating_add(c.len_utf8()) > MAX_TITLE * 4 {
-                            break;
-                        }
-                        text.push(c);
+                        append_text(text, c.encode_utf8(&mut [0; 4]), bounds, &mut retained)?;
                     }
                 }
             }
             continue;
         }
-        let (Some(id), Some(m)) = (id, font.as_ref().and_then(|f| metrics.get(f))) else { continue };
+        let metric = font.as_ref().and_then(|f| metrics.get(f));
+        if bounds.strict && id.is_some() && metric.is_none() && matches!(op.op.as_slice(), b"Tj" | b"TJ" | b"'" | b"\"") {
+            return Err("marked text has no usable font resource".into());
+        }
+        let (Some(id), Some(m)) = (id, metric) else { continue };
         let text = out.entry(id).or_default();
-        if text.len() >= MAX_TITLE * 4 {
+        if !bounds.strict && text.len() >= bounds.per_mark {
             continue;
         }
         match op.op.as_slice() {
             b"Tj" | b"'" | b"\"" => {
                 if op.op != b"Tj" {
-                    text.push(' ');
+                    append_text(text, " ", bounds, &mut retained)?;
                 }
                 if let Some(s) = op.operands.iter().rev().find_map(Object::as_string) {
-                    text.push_str(&m.decode(&s.bytes));
+                    append_codes(text, m, &s.bytes, bounds, &mut retained)?;
                 }
             }
             b"TJ" => {
                 for item in op.operands.first().and_then(Object::as_array).into_iter().flatten() {
                     match item {
-                        Object::String(s) => text.push_str(&m.decode(&s.bytes)),
-                        n if n.as_f64().is_some_and(|n| n < -200.0) => text.push(' '),
+                        Object::String(s) => append_codes(text, m, &s.bytes, bounds, &mut retained)?,
+                        n if n.as_f64().is_some_and(|n| n < -200.0) => append_text(text, " ", bounds, &mut retained)?,
                         _ => {}
                     }
                 }
             }
-            b"Td" | b"TD" | b"T*" | b"Tm" => text.push(' '),
+            b"Td" | b"TD" | b"T*" | b"Tm" => append_text(text, " ", bounds, &mut retained)?,
             _ => {}
         }
     }
-    out
+    if bounds.strict && !stack.is_empty() {
+        return Err("unclosed marked content".into());
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TextBounds {
+    pub per_mark: usize,
+    pub strict: bool,
+}
+
+fn bounded_content(doc: &Document, page: &Dict) -> Result<Vec<u8>, String> {
+    const MAX_CONTENT: usize = 16 << 20;
+    let Some(content) = page.get(b"Contents") else { return Ok(Vec::new()) };
+    let value = doc.resolve(content);
+    let items = match &*value {
+        Object::Array(items) => items.as_slice(),
+        item => std::slice::from_ref(item),
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let value = doc.resolve(item);
+        let Some(stream) = (match &*value {
+            Object::Stream(stream) => Some(stream),
+            _ => None,
+        }) else {
+            return Err("page Contents is not a stream".into());
+        };
+        let bytes = stream.decoded_within(MAX_CONTENT.saturating_sub(out.len())).map_err(|e| format!("reading marked content: {e}"))?;
+        if bytes.len().saturating_add(out.len()).saturating_add(1) > MAX_CONTENT {
+            return Err("marked content exceeds 16 MiB".into());
+        }
+        out.extend_from_slice(&bytes);
+        out.push(b'\n');
+    }
+    Ok(out)
+}
+
+fn append_text(out: &mut String, text: &str, bounds: TextBounds, retained: &mut usize) -> Result<(), String> {
+    if bounds.strict && text.len() > bounds.per_mark.saturating_sub(out.len()) {
+        return Err("marked text exceeds the output limit".into());
+    }
+    for ch in text.chars() {
+        if ch.len_utf8() > bounds.per_mark.saturating_sub(out.len()) {
+            break;
+        }
+        if ch.len_utf8() > (64usize << 20).saturating_sub(*retained) {
+            return Err("marked text exceeds 64 MiB".into());
+        }
+        out.push(ch);
+        *retained += ch.len_utf8();
+    }
+    Ok(())
+}
+
+fn append_codes(out: &mut String, metrics: &Metrics, bytes: &[u8], bounds: TextBounds, retained: &mut usize) -> Result<(), String> {
+    if bytes.len() > 100_000 {
+        return Err("text string exceeds 100000 encoded bytes".into());
+    }
+    for (code, _) in metrics.codes(bytes) {
+        if let Some(text) = metrics.text_of(code) {
+            append_text(out, &text, bounds, retained)?;
+        }
+    }
+    Ok(())
 }

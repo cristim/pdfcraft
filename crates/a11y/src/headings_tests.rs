@@ -84,3 +84,59 @@ fn marked_actualtext_long_and_deep_replacements_are_bounded() {
     let text = "BT /H1 << /MCID 0 >> BDC /Span /Long BDC (bad) Tj EMC /Span /Long BDC (bad) Tj EMC EMC ET";
     assert_eq!(titles(text, &format!("/Long << /ActualText ({replacement}) >>"), "0"), ["A".repeat(256)]);
 }
+
+fn marked(content: &str, font: &str, bound: usize, strict: bool) -> Result<std::collections::HashMap<i64, String>, String> {
+    let doc = pdf(
+        &[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".into(),
+            stream(content),
+            font.into(),
+            stream("1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <41> <0041004200430044> endbfchar"),
+        ],
+        "",
+    );
+    crate::headings::marked_texts(&doc, &pdfcraft_model::pages(&doc)[0].dict, crate::headings::TextBounds { per_mark: bound, strict })
+}
+
+#[test]
+fn strict_marked_text_preserves_long_text_while_heading_mode_caps_it() {
+    let content = format!("BT /F1 12 Tf /P << /MCID 0 >> BDC ({}) Tj EMC ET", "A".repeat(2000));
+    assert_eq!(marked(&content, FONT, 4096, true).unwrap()[&0], "A".repeat(2000));
+    assert_eq!(marked(&content, FONT, 1024, false).unwrap()[&0], "A".repeat(1024));
+    assert!(marked(&content, FONT, 100, true).unwrap_err().contains("output limit"));
+}
+
+#[test]
+fn strict_marked_text_checks_tounicode_expansion_before_append() {
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R >>";
+    let content = "BT /F1 12 Tf /P << /MCID 0 >> BDC (A) Tj EMC ET";
+    assert_eq!(marked(content, font, 4, true).unwrap()[&0], "ABCD");
+    assert!(marked(content, font, 3, true).unwrap_err().contains("output limit"));
+}
+
+#[test]
+fn strict_marked_text_omits_artifacts_and_refuses_deep_or_unclosed_marks() {
+    let content = "BT /F1 12 Tf /P << /MCID 0 >> BDC (A) Tj /Artifact BMC (SECRET) Tj EMC (B) Tj EMC ET";
+    assert_eq!(marked(content, FONT, 128, true).unwrap()[&0], "AB");
+    assert!(marked("/P << /MCID 0 >> BDC", FONT, 128, true).unwrap_err().contains("unclosed"));
+    assert!(marked(&"/Span BMC ".repeat(257), FONT, 128, true).unwrap_err().contains("levels"));
+}
+
+#[test]
+fn strict_marked_text_refuses_broken_streams() {
+    let doc = pdf(
+        &[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".into(),
+            "<< /Filter /FlateDecode /Length 3 >>\nstream\nbad\nendstream".into(),
+        ],
+        "",
+    );
+    assert!(
+        crate::headings::marked_texts(&doc, &pdfcraft_model::pages(&doc)[0].dict, crate::headings::TextBounds { per_mark: 128, strict: true })
+            .is_err()
+    );
+}
