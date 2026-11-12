@@ -186,6 +186,7 @@ pub fn tools() -> Vec<ToolDef> {
             .cmd("edit.find")
             .with(schema(json!({ "doc": doc(), "query": { "type": "string", "minLength": 1 }, "limit": { "type": "integer", "minimum": 1, "description": "Maximum matches (default 500). When another match exists, next holds start_page and skip to continue. complete is false for either additional matches or failed pages; an exhausted search with warnings has no next." },
                 "start_page": { "type": "integer", "minimum": 1, "description": "Page to start searching from (default 1)." },
+                "stem_words": { "type": "boolean", "default": false, "description": "Match complete English word forms using Snowball stemming, ignoring case. Query: 1–1024 ASCII words, at most 4096 bytes, with single internal apostrophes. Phrases cross whitespace, not punctuation. Unsupported queries are errors; oversized pages/words produce warnings and complete=false." },
                 "skip": { "type": "integer", "minimum": 0, "description": "Matches to pass over on start_page before returning any (default 0)." } }), &["doc", "query"])),
         t("page_rotate", "Rotate pages", "Rotate pages by a multiple of 90 degrees (positive is clockwise): the listed pages (default all), filtered like Acrobat's Rotate Pages by subset (all, even, odd page numbers) and orientation (all, landscape, portrait). Undoable.")
             .cmd("page.rotate")

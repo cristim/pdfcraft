@@ -98,6 +98,17 @@ claude mcp add pdfcraft -- "C:\Program Files\PdfCraft\pdfcraft-cli.exe" mcp --ro
 claude mcp add pdfcraft -- pdfcraft-cli mcp --root <dir>
 ```
 
+## English word-form search
+
+`text_find` keeps literal matching by default. Set `stem_words: true` to find complete English
+word forms, such as `connect` matching `connections` and `connected`, using Snowball English
+stemming without case sensitivity. Queries accept ASCII letters and single internal apostrophes,
+1–1024 whitespace-separated words, and at most 4096 bytes. Phrases cross whitespace and line
+breaks, but not punctuation. This mode does not stem accented or non-English words or identifiers.
+Invalid queries return errors. Pages with words over 4096 bytes or work exceeding a conservative
+64 MiB allocation estimate return warnings and `complete: false`; the estimate does not bound
+total process memory. Include `stem_words: true` again when following `next` continuations.
+
 ## Adding a tool
 
 1. Add the engine capability first, with its tests (the tool is a thin adapter).

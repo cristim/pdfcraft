@@ -1787,6 +1787,11 @@ impl Automation {
         let doc = self.doc(a)?;
         let (id, n) = (doc.id, doc.info.pages.len());
         let query = a.str("query")?;
+        let stems = if a.opt_bool("stem_words")?.unwrap_or(false) {
+            Some(pdfcraft_render::text::EnglishStemQuery::new(query).map_err(|message| ToolError::InvalidArgs(message.into()))?)
+        } else {
+            None
+        };
         let limit = usize::try_from(a.opt_int("limit")?.unwrap_or(500).max(1)).unwrap_or(usize::MAX);
         let start = match a.opt_int("start_page")? {
             None => 0,
@@ -1804,8 +1809,16 @@ impl Automation {
             let pages: Vec<usize> = (first..end).collect();
             let texts = self.page_text_results(id, &pages, extract)?;
             for (p, text) in texts {
-                let text = match text {
-                    Ok(text) => text,
+                let skip_here = if p == start { skip } else { 0 };
+                let needed = limit.saturating_sub(matches.len()).saturating_add(skip_here).saturating_add(1);
+                let (text, ranges) = match text.and_then(|text| {
+                    let ranges = match &stems {
+                        Some(stems) => text.find_stems_limited(stems, needed).map_err(str::to_string)?,
+                        None => text.find_opts_limited(query, false, false, needed),
+                    };
+                    Ok((text, ranges))
+                }) {
+                    Ok(found) => found,
                     Err(mut error) => {
                         warning_count += 1;
                         if warnings.len() < FIND_MAX_WARNINGS {
@@ -1817,11 +1830,7 @@ impl Automation {
                         continue;
                     }
                 };
-                let skip_here = if p == start { skip } else { 0 };
-                // One extra match proves that the caller needs a continuation. Include skipped
-                // matches on the starting page when bounding the temporary per-page result.
-                let needed = limit.saturating_sub(matches.len()).saturating_add(skip_here).saturating_add(1);
-                for (k, r) in text.find_opts_limited(query, false, false, needed).into_iter().enumerate().skip(skip_here) {
+                for (k, r) in ranges.into_iter().enumerate().skip(skip_here) {
                     if matches.len() == limit {
                         next = Some(json!({ "start_page": p + 1, "skip": k }));
                         break 'search;
@@ -2397,6 +2406,31 @@ mod tests {
 
     fn search_document(a: &mut Automation, pages: usize) -> DocId {
         a.session.open("synthetic.pdf", None, Arc::new(numbered_pages(pages)), None).unwrap()
+    }
+
+    #[test]
+    fn stem_search_validates_before_extraction_and_reports_unsupported_pages() {
+        let mut a = Automation::new();
+        let id = search_document(&mut a, 2);
+        let invalid = json!({ "doc": id.0, "query": "café", "stem_words": true });
+        assert!(a.text_find_with(&Args(&invalid), &mut |_, _, _| panic!("invalid query extracted pages")).is_err());
+        let args = json!({ "doc": id.0, "query": "Page", "stem_words": true });
+        let found = a
+            .text_find_with(&Args(&args), &mut |bytes, password, pages| {
+                let mut texts = extract_parallel(bytes, password, pages);
+                if let Some((_, Ok(text))) = texts.iter_mut().find(|(p, _)| *p == 0) {
+                    Arc::make_mut(text).glyphs.get_mut(0).unwrap().text = "a".repeat(4097);
+                }
+                texts
+            })
+            .unwrap();
+        assert_eq!(found["count"], 1);
+        assert_eq!(found["matches"][0]["page"], 2);
+        assert_eq!(found["complete"], false);
+        assert_eq!(found["warning_count"], 1);
+        assert_eq!(found["warnings"][0]["page"], 1);
+        assert!(found["warnings"][0]["error"].as_str().unwrap().contains("word longer"));
+        assert!(found.get("next").is_none());
     }
 
     #[test]

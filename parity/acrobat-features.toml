@@ -1395,7 +1395,7 @@ status = "shipped"
 commands = ["edit.find"]
 tools = []
 evidence = ["crates/ui-egui/tests/viewer.rs::view_history_select_all_and_find_options"]
-notes = "whole words only, case-sensitive"
+notes = "whole words only, case-sensitive; text_find also offers opt-in English Snowball stemming with full-word ranges, whitespace-only phrases and explicit query/page limits; stem search UI is not yet available"
 
 [[feature]]
 id = "view.find-in-comments-bookmarks"

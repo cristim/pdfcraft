@@ -396,6 +396,38 @@ fn file_writing_tools_are_not_read_only() {
 }
 
 #[test]
+fn english_stem_find_is_opt_in_preserves_words_and_continuations() {
+    let dir = workdir("stem-find");
+    let mut a = auto(&dir);
+    let doc = ok(&mut a, "doc_create", json!({ "from": "blank", "width": 400, "height": 300 }))["doc"].as_u64().unwrap();
+    ok(&mut a, "page_add_text", json!({ "doc": doc, "page": 1, "text": "connections connected connections", "at": [20, 100], "size": 12 }));
+    assert_eq!(ok(&mut a, "text_find", json!({ "doc": doc, "query": "connecting" }))["count"], 0);
+    let first = ok(&mut a, "text_find", json!({ "doc": doc, "query": "connecting", "stem_words": true, "limit": 1 }));
+    assert_eq!(first["count"], 1);
+    assert_eq!(first["complete"], false);
+    assert_eq!(first["matches"][0]["text"], "connections");
+    assert!(!first["matches"][0]["rects"].as_array().unwrap().is_empty());
+    let second = ok(
+        &mut a,
+        "text_find",
+        json!({ "doc": doc, "query": "connecting", "stem_words": true, "limit": 1,
+        "start_page": first["next"]["start_page"], "skip": first["next"]["skip"] }),
+    );
+    assert_eq!(second["matches"][0]["text"], "connected");
+    let third = ok(
+        &mut a,
+        "text_find",
+        json!({ "doc": doc, "query": "connecting", "stem_words": true, "limit": 1,
+        "start_page": second["next"]["start_page"], "skip": second["next"]["skip"] }),
+    );
+    assert_eq!(third["matches"][0]["text"], "connections");
+    assert_eq!(third["complete"], true);
+    assert!(third.get("next").is_none());
+    assert!(matches!(a.call("text_find", &json!({ "doc": doc, "query": "café", "stem_words": true })), Err(ToolError::InvalidArgs(_))));
+    assert_eq!(ok(&mut a, "text_find", json!({ "doc": doc, "query": "connecting", "stem_words": false }))["count"], 0);
+}
+
+#[test]
 fn open_inspect_render_and_find() {
     let dir = workdir("inspect");
     let mut a = auto(&dir);

@@ -16,6 +16,9 @@ use hayro::hayro_interpret::{
 use kurbo::{Affine, BezPath, Rect, Shape};
 use std::collections::HashMap;
 
+mod stem;
+pub use stem::EnglishStemQuery;
+
 /// One glyph on the page.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextGlyph {
